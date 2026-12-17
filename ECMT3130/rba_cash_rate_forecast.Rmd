@@ -1,0 +1,236 @@
+---
+title: "ECMT3130: Forecasting the Reserve Bank of Australia Cash Rate"
+author: "Yingtong Zhu"
+date: "May 2026"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r packages}
+# install.packages(c("readrba", "readabs", "data.table", "dplyr", "lubridate", "ggplot2", "sandwich", "lmtest"))
+library(readrba)    # RBA statistical tables
+library(readabs)    # ABS time series
+library(data.table)
+library(dplyr)
+library(lubridate)
+library(ggplot2)
+library(sandwich)
+library(lmtest)
+```
+
+## 1. Data
+
+Two monthly series from official sources:
+
+- **Cash rate target** (`FIRMMCRTD`, RBA) — dependent variable `y`
+- **Consumer price inflation** (ABS, two quarterly/ monthly series combined) — regressor `x`
+
+```{r data-raw}
+interest_rate <- read_rba(series_id = "FIRMMCRTD")
+
+inflation1 <- read_abs(series_id = "A128478318V")
+inflation2 <- read_abs(series_id = "A130393721F")
+
+inf1 <- as.data.table(na.omit(inflation1))
+inf2 <- as.data.table(na.omit(inflation2)[7:12, ])   # keep the monthly observations
+
+inf <- bind_rows(inf1, inf2) |>
+  select(date, value) |>
+  rename(x = value)                                   # x = inflation rate
+
+monthly_interest_rate <- interest_rate |>
+  mutate(date = floor_date(date, "month")) |>
+  group_by(date) |>
+  slice(1) |>
+  ungroup()
+
+int <- as.data.table(monthly_interest_rate) |>
+  select(date, value) |>
+  rename(y = value)                                   # y = cash rate
+
+data <- full_join(int, inf, by = "date") |>
+  as.data.table()
+
+# One inflation observation in the raw series is an outlier / data entry error;
+# set it to the prevailing rate before fitting.
+data[436, 3] <- 4.6
+data <- data[complete.cases(data)]
+```
+
+## 2. Visual inspection and stationarity
+
+```{r plots, fig.width=7, fig.height=3.5}
+ggplot(int, aes(x = date, y = y)) +
+  geom_line() +
+  labs(title = "Cash Rate Over Time", x = "Date", y = "Cash rate (%)") +
+  theme_minimal()
+
+ggplot(inf, aes(x = date, y = x)) +
+  geom_line() +
+  labs(title = "Inflation Rate Over Time", x = "Date", y = "Inflation rate (%)") +
+  theme_minimal()
+
+ggplot(data, aes(x = date)) +
+  geom_line(aes(y = y, color = "Cash rate")) +
+  geom_line(aes(y = x, color = "Inflation")) +
+  labs(title = "Cash Rate and Inflation", x = "Date", y = "Per cent", color = NULL) +
+  theme_minimal()
+```
+
+Sample autocorrelations and simple Dickey-Fuller-style regressions
+($\Delta z_t = \alpha + \rho z_{t-1} + e_t$; $t$-statistic on $\rho$ compared with
+the DF critical values):
+
+```{r acf-adf, fig.width=7, fig.height=3}
+acf(int$y); pacf(int$y)
+acf(inf$x); pacf(inf$x)
+
+int[, ly := shift(y, 1)]
+int[, dy := y - ly]
+int <- int[complete.cases(int)]
+summary(lm(dy ~ ly, data = int))
+
+inf[, lx := shift(x, 1)]
+inf[, dx := x - lx]
+inf <- inf[complete.cases(inf)]
+summary(lm(dx ~ lx, data = inf))
+```
+
+Both series are persistent and behave like unit-root processes; the models below
+therefore work in levels with lagged dependent variables and test the
+out-of-sample forecasts directly rather than imposing a first-differenced
+specification.
+
+## 3. Lags, train/test split and benchmark
+
+```{r lags}
+data <- data[, `:=`(y1 = shift(y, 1), y2 = shift(y, 2), y3 = shift(y, 3), y4 = shift(y, 4))]
+data <- data[, `:=`(x1 = shift(x, 1), x2 = shift(x, 2), x3 = shift(x, 3), x4 = shift(x, 4))]
+data <- data[complete.cases(data)]
+
+train <- data[date < "2023-01-01"]
+test  <- data[date >= "2023-01-01"]
+
+R <- nrow(train)   # rolling-window size
+P <- nrow(test)    # number of out-of-sample forecasts
+T <- R + P
+
+# Random-walk forecast: next month's rate = this month's rate
+data$rw <- NA_real_
+for (i in 1:P) {
+  data$rw[R + i] <- data$y1[R + i]
+}
+```
+
+## 4. Model selection by SIC
+
+```{r sic-ar}
+ar1 <- lm(y ~ y1, data = train)
+ar2 <- lm(y ~ y1 + y2, data = train)
+ar3 <- lm(y ~ y1 + y2 + y3, data = train)
+ar4 <- lm(y ~ y1 + y2 + y3 + y4, data = train)
+
+sic <- function(model) {
+  log(sum(residuals(model)^2)) +
+    log(length(residuals(model))) * length(coef(model)) / length(residuals(model))
+}
+
+c(AR1 = sic(ar1), AR2 = sic(ar2), AR3 = sic(ar3), AR4 = sic(ar4))
+# AR(2) has the lowest SIC among the pure autoregressions
+```
+
+```{r sic-ardl}
+# ARDL(p, q) grid: p = lags of y (1..4), q = lags of x (1..4)
+ardl_models <- list()
+for (p in 1:4) {
+  for (q in 1:4) {
+    f <- as.formula(paste("y ~", paste(c(paste0("y", 1:p), paste0("x", 1:q)), collapse = " + ")))
+    ardl_models[[paste0("ARDL(", p, ",", q, ")")]] <- lm(f, data = train)
+  }
+}
+
+ardl_sic <- sapply(ardl_models, sic)
+sort(ardl_sic)[1:5]
+# ARDL(2,1) has the lowest SIC
+```
+
+## 5. Rolling one-step-ahead forecasts
+
+For each test observation the model is re-estimated on the most recent `R`
+observations and used to forecast the next month.
+
+```{r forecasts}
+data$far2    <- NA_real_
+data$fardl21 <- NA_real_
+
+for (i in 1:P) {
+  # AR(2)
+  r2 <- lm(y ~ y1 + y2, data = data[i:(R - 1 + i)])
+  data$far2[R + i] <- coef(r2)[1] + coef(r2)[2] * data$y1[R + i] + coef(r2)[3] * data$y2[R + i]
+
+  # ARDL(2,1)
+  r21 <- lm(y ~ y1 + y2 + x1, data = data[i:(R - 1 + i)])
+  data$fardl21[R + i] <- coef(r21)[1] + coef(r21)[2] * data$y1[R + i] +
+    coef(r21)[3] * data$y2[R + i] + coef(r21)[4] * data$x1[R + i]
+}
+```
+
+## 6. Forecast evaluation
+
+### Unbiasedness ($E(e_t) = 0$) and efficiency ($e_t$ uncorrelated with the forecast)
+
+Regress the forecast error on a constant (unbiasedness) and on the forecast
+(efficiency), using HAC standard errors.
+
+```{r eval}
+eval_forecast <- function(err, fc, label) {
+  cat("\n---", label, "---\n")
+  cat("Unbiasedness:  ")
+  print(coeftest(lm(err ~ 1), vcov. = vcovHAC(lm(err ~ 1))))
+  cat("Efficiency:    ")
+  print(coeftest(lm(err ~ fc), vcov. = vcovHAC(lm(err ~ fc))))
+}
+
+data$rw.e     <- data$y - data$rw
+data$ar2.e    <- data$y - data$far2
+data$ardl21.e <- data$y - data$fardl21
+
+eval_forecast(data$rw.e,     data$rw,      "Random walk")
+eval_forecast(data$ar2.e,    data$far2,    "AR(2)")
+eval_forecast(data$ardl21.e, data$fardl21, "ARDL(2,1)")
+```
+
+### Diebold-Mariano tests (squared-error loss, HAC variance)
+
+```{r dm}
+data$d_rw_ar2  <- data$rw.e^2     - data$ar2.e^2      # >0: AR(2) better than RW
+data$d_rw_ardl <- data$rw.e^2     - data$ardl21.e^2   # >0: ARDL better than RW
+data$d_ar2_ardl <- data$ar2.e^2   - data$ardl21.e^2   # >0: ARDL better than AR(2)
+
+dm_test <- function(d, label) {
+  m <- lm(d ~ 1)
+  cat("\n---", label, "---\n")
+  print(coeftest(m, vcov. = vcovHAC(m)))
+}
+dm_test(data$d_rw_ar2,   "RW vs AR(2)")
+dm_test(data$d_rw_ardl,  "RW vs ARDL(2,1)")
+dm_test(data$d_ar2_ardl, "AR(2) vs ARDL(2,1)")
+```
+
+## 7. Forecast for the May 2026 cash rate
+
+Using the full sample and the ARDL specification:
+
+```{r final-forecast}
+rardl <- lm(y ~ y1 + y2 + x1 + x2, data = data[1:T])
+f_may <- coef(rardl)[1] + coef(rardl)[2] * data$y1[T] + coef(rardl)[3] * data$y2[T] +
+  coef(rardl)[4] * data$x1[T] + coef(rardl)[5] * data$x2[T]
+
+actual_may <- interest_rate$value[nrow(interest_rate)]
+cat(sprintf("Forecast for May 2026: %.2f%%\n", as.numeric(f_may)))
+cat(sprintf("Actual May 2026:       %.2f%%\n", actual_may))
+summary(rardl)
+```
